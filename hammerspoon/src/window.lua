@@ -1650,7 +1650,43 @@ local function bindStageManagerWindow(spec, index)
         button:performAction(AX.Press)
         return
       end
-      local event, point = hs.eventtap.event, hs.geometry(button.AXFrame).center
+      local event, point = hs.eventtap.event
+      local regions, system = { button.AXFrame }, hs.axuielement.systemWideElement()
+      for _ = 1, 25 do
+        table.sort(regions, function(a, b) return a.w * a.h < b.w * b.h end)
+        local region = regions[#regions]
+        if region == nil then break end
+        point = { x = region.x + region.w / 2, y = region.y + region.h / 2 }
+        local hit = system:elementAtPosition(point)
+        if hit == button then break end
+        local blocked = hit and hit.AXFrame
+        local checked = point
+        point = nil
+        if blocked == nil or blocked.w <= 0 or blocked.h <= 0
+            or checked.x < blocked.x or checked.x >= blocked.x + blocked.w
+            or checked.y < blocked.y or checked.y >= blocked.y + blocked.h then break end
+        -- Remove the hit element's bounds from every remaining candidate region.
+        local remaining = {}
+        for _, r in ipairs(regions) do
+          local left, top = math.max(r.x, blocked.x), math.max(r.y, blocked.y)
+          local right = math.min(r.x + r.w, blocked.x + blocked.w)
+          local bottom = math.min(r.y + r.h, blocked.y + blocked.h)
+          if left >= right or top >= bottom then
+            tinsert(remaining, r)
+          else
+            for _, piece in ipairs({
+              { x = r.x, y = r.y, w = r.w, h = top - r.y },
+              { x = r.x, y = bottom, w = r.w, h = r.y + r.h - bottom },
+              { x = r.x, y = top, w = left - r.x, h = bottom - top },
+              { x = right, y = top, w = r.x + r.w - right, h = bottom - top },
+            }) do
+              if piece.w > 0 and piece.h > 0 then tinsert(remaining, piece) end
+            end
+          end
+        end
+        regions = remaining
+      end
+      if point == nil then return end
       local mousePosition = hs.mouse.absolutePosition()
       for _, kind in ipairs({ event.types.leftMouseDown, event.types.leftMouseUp }) do
         event.newMouseEvent(kind, point, {}):setProperty(event.properties.mouseEventClickState, 1):post()
