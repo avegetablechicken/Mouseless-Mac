@@ -175,7 +175,7 @@ function Engine:rebuild(reconcile)
   if reconcile then
     -- `hs.window.list` only reports on-screen windows, which sent every window on
     -- another Space, minimized or hidden through AX checks on each refresh.
-    local ok, ids, owners = pcall(self.capture.windowIDs)
+    local ok, ids, owners = pcall(self.capture.windowIDs, self.records)
     if ok and type(ids) == 'table' then
       live, now = {}, self.h.timer.secondsSinceEpoch()
       -- An ordered-out panel keeps its WindowServer number after its AX window is

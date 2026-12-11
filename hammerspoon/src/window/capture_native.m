@@ -15,6 +15,9 @@ extern void lua_pushcclosure(lua_State *, lua_CFunction, int);
 extern void lua_setfield(lua_State *, int, const char *);
 extern void lua_rawseti(lua_State *, int, lua_Integer);
 extern int lua_toboolean(lua_State *, int);
+extern int lua_type(lua_State *, int);
+extern int lua_rawgeti(lua_State *, int, lua_Integer);
+extern void lua_settop(lua_State *, int);
 
 static NSObject *lock;
 static NSMutableArray<NSDictionary *> *pending, *completed;
@@ -261,10 +264,16 @@ static int windowIDs(lua_State *L) {
     NSMutableDictionary<NSNumber *, NSNumber *> *owners = [NSMutableDictionary dictionaryWithCapacity:count];
     const void **unknown = malloc(sizeof(void *) * (count ? count : 1));
     CFIndex unknownCount = 0;
+    // Re-describe tracked windows so panels that change layer after creation do not stay cached as normal.
+    BOOL refresh = lua_type(L, 1) == 5;
     for (CFIndex i = 0; i < count; i++) {
         const void *wid = CFArrayGetValueAtIndex(ids, i);
         NSNumber *key = @((CGWindowID)(uintptr_t)wid);
         NSNumber *owner = windowOwners[key];
+        if (refresh && owner) {
+            if (lua_rawgeti(L, 1, key.longLongValue) != 0) owner = nil;
+            lua_settop(L, -2);
+        }
         if (owner) owners[key] = owner; else unknown[unknownCount++] = wid;
     }
     if (unknownCount > 0) {
