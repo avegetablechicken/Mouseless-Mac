@@ -595,8 +595,63 @@ local function findHomebrewExecutable(name)
 end
 
 local PAC_ROUTE_TYPES = {
-  PROXY = "http", HTTP = "http", SOCKS = "socks", SOCKS5 = "socks",
+  PROXY = "http", HTTP = "http", SOCKS = "socks", SOCKS4 = "socks", SOCKS5 = "socks",
 }
+
+-- Evaluate a PAC file through macOS CFNetwork so both single-URL exit probes
+-- and TUN-mode batch queries match system proxy resolution without external tools.
+local SYSTEM_PAC_EVAL_SCRIPT = [=[
+ObjC.import("Foundation");
+ObjC.import("CFNetwork");
+ObjC.import("stdlib");
+function run(argv) {
+  var pac = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+  if (pac.isNil()) pac = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSISOLatin1StringEncoding, null);
+  if (pac.isNil()) $.exit(2);
+  var batch = argv[1] === "file";
+  var urls;
+  if (batch) {
+    var text = $.NSString.stringWithContentsOfFileEncodingError(argv[2], $.NSUTF8StringEncoding, null);
+    if (text.isNil()) $.exit(2);
+    urls = text.js.split(/\r?\n/).filter(function(s) { return s.length > 0; });
+  } else {
+    urls = [argv[2]];
+  }
+  var lines = [];
+  for (var i = 0; i < urls.length; i++) {
+    var target = $.NSURL.URLWithString(urls[i]);
+    if (target.isNil()) {
+      if (batch) continue;
+      $.exit(1);
+    }
+    var err = Ref();
+    var ref = $.CFNetworkCopyProxiesForAutoConfigurationScript(pac, target, err);
+    var arr = ObjC.castRefToObject(ref);
+    if (arr.isNil()) $.exit(1);
+    var items = ObjC.deepUnwrap(arr) || [];
+    var routes = [];
+    for (var j = 0; j < items.length; j++) {
+      var item = items[j];
+      var t = item.kCFProxyTypeKey;
+      if (t === "kCFProxyTypeNone") {
+        routes.push("DIRECT");
+      } else if (t === "kCFProxyTypeHTTP" || t === "kCFProxyTypeHTTPS" || t === "kCFProxyTypeSOCKS") {
+        var host = item.kCFProxyHostNameKey;
+        var port = item.kCFProxyPortNumberKey;
+        if (host && port) {
+          if (host.indexOf(":") !== -1 && host[0] !== "[") host = "[" + host + "]";
+          var kind = t === "kCFProxyTypeSOCKS"
+            ? (item.kCFStreamPropertySOCKSVersion === "kCFStreamSocketSOCKSVersion4" ? "SOCKS4" : "SOCKS5")
+            : "PROXY";
+          routes.push(kind + " " + host + ":" + port);
+        }
+      }
+    }
+    lines.push(batch ? (urls[i] + " : " + routes.join("; ")) : routes.join("; "));
+  }
+  return lines.join("\n");
+}
+]=]
 
 -- Domain or IPv4 address in a PAC string literal, such as a gfwlist rule
 local function pacLiteralHost(literal)
@@ -608,10 +663,10 @@ local function pacLiteralHost(literal)
 end
 
 -- Outbounds, route rules and final outbound from a PAC file evaluated with
--- pactester. TUN mode sees no URLs, so every host the PAC mentions is
+-- macOS CFNetwork. TUN mode sees no URLs, so every host the PAC mentions is
 -- evaluated, and hosts routed like the PAC's default need no rule unless
 -- they are exceptions under a host routed otherwise.
-local function pactesterPACRoute(tester, body)
+local function systemPACRoute(body)
   mkdir(tunServiceDir)
   local pacPath, urlsPath = tunServiceDir .. "proxy.pac", tunServiceDir .. "urls.txt"
   local hosts, seen = { "hammerspoon-tun.invalid" }, {}
@@ -629,25 +684,28 @@ local function pactesterPACRoute(tester, body)
   pacFile:close()
   for _, host in ipairs(hosts) do urlsFile:write("https://", host, "/\n") end
   urlsFile:close()
-  local output, ok = hs.execute(strfmt("%s -p %s -f %s", shellQuote(tester),
-      shellQuote(pacPath), shellQuote(urlsPath)))
+  local output, ok = hs.execute(strfmt(
+      "/usr/bin/osascript -l JavaScript -e %s -- %s file %s",
+      shellQuote(SYSTEM_PAC_EVAL_SCRIPT), shellQuote(pacPath), shellQuote(urlsPath)))
   if not ok then return end
 
   local outbounds, routes = {}, {}
   local function outboundTag(route)
     if route == "DIRECT" then return "direct" end
-    local kind, host, port = route:match("^(%u+)%s+([^%s:]+):(%d+)$")
+    local kind, host, port = route:match("^([%u%d]+)%s+%[?([^%s%]]+)%]?:(%d+)$")
     if PAC_ROUTE_TYPES[kind] == nil then return end
     local tag = kind .. " " .. host .. ":" .. port
     if not tfind(outbounds, function(o) return o.tag == tag end) then
-      tinsert(outbounds, { tag = tag, type = PAC_ROUTE_TYPES[kind],
-                           server = host, server_port = tonumber(port) })
+      local outbound = { tag = tag, type = PAC_ROUTE_TYPES[kind],
+                         server = host, server_port = tonumber(port) }
+      if kind == "SOCKS4" then outbound.version = "4a" end
+      tinsert(outbounds, outbound)
     end
     return tag
   end
   for line in output:gmatch("[^\n]+") do
     local host, result = line:match("^https://(.-)/ : (.*)$")
-    local route = result and result:match("^%s*([^;]-)%s*;") or result
+    local route = result and (result:match("^%s*([^;]-)%s*;") or result:match("^%s*(.-)%s*$"))
     if host and route then routes[host] = outboundTag(route) end
   end
   local final = routes["hammerspoon-tun.invalid"]
@@ -697,53 +755,16 @@ local function pactesterPACRoute(tester, body)
   return outbounds, rules, final
 end
 
--- Outbounds, route rules and final outbound from a PAC file generated by
--- gfwlist2pac, read without pactester; its Adblock-style rules are reduced
--- to domains.
-local function gfwlistPACRoute(body)
-  local kind, host, port = body:match(
-      'var%s+proxy%s*=%s*"%s*(%u+)%s+([^%s:;"]+):(%d+)')
-  local list = body:match("var%s+rules%s*=%s*%[(.-)\n%];")
-  if PAC_ROUTE_TYPES[kind] == nil or list == nil then return end
-  local direct, proxied, addresses = {}, {}, {}
-  for entry in list:gmatch('"([^"\n]*)"') do
-    -- Regular expressions match whole URLs and cannot be reduced to domains.
-    local domain = entry:sub(1, 1) ~= "/" and pacLiteralHost(entry)
-    if domain and domain:match("^%d+%.%d+%.%d+%.%d+$") then
-      if entry:sub(1, 2) ~= "@@" then tinsert(addresses, domain .. "/32") end
-    elseif domain then
-      tinsert(entry:sub(1, 2) == "@@" and direct or proxied, domain)
-    end
-  end
-  local rules = {}
-  if #direct > 0 then
-    tinsert(rules, { domain_suffix = direct, outbound = "direct" })
-  end
-  if #proxied > 0 then
-    tinsert(rules, { domain_suffix = proxied, outbound = "proxy" })
-  end
-  if #addresses > 0 then
-    tinsert(rules, { ip_cidr = addresses, outbound = "proxy" })
-  end
-  return {{ tag = "proxy", type = PAC_ROUTE_TYPES[kind],
-            server = host, server_port = tonumber(port) }}, rules, "direct"
-end
-
 local function startTUNService(name)
   local outbounds, pacRules, final
   local info = NetworkWatcher:proxies()
   if info.ProxyAutoConfigEnable == 1 then
     local status, body = hs.http.get(info.ProxyAutoConfigURLString)
     if status == 200 and body ~= nil then
-      local tester = findHomebrewExecutable("pactester")
-      if tester then
-        outbounds, pacRules, final = pactesterPACRoute(tester, body)
-      else
-        outbounds, pacRules, final = gfwlistPACRoute(body)
-      end
+      outbounds, pacRules, final = systemPACRoute(body)
     end
     if outbounds == nil then
-      hs.alert("Unable to read the PAC file for TUN mode. Install pactester with: brew install pacparser")
+      hs.alert("Unable to evaluate the PAC file for TUN mode.")
       return false
     end
   else
@@ -1776,9 +1797,8 @@ local function promptProxyExitCredentials(address, request)
 end
 
 local PROXY_EXIT_HELP = {
-  pactester_missing = "pactester is not installed, so the PAC route cannot be resolved. Install it with: brew install pacparser",
   pac_unreachable = "The configured PAC URL did not respond. Check the PAC URL and its local web server.",
-  pac_invalid = "pactester could not evaluate the configured PAC file. Check the PAC file syntax.",
+  pac_invalid = "macOS could not evaluate the configured PAC file. Check the PAC file syntax.",
   pac_no_route = "The PAC file returned no route for the exit IP request. Check its FindProxyForURL result.",
   route_unsupported = "The PAC file returned an unsupported route. Use DIRECT, PROXY, HTTP, HTTPS, or SOCKS.",
   request_timeout = "The exit IP lookup timed out. Check the network and selected proxy, then retry.",
@@ -1876,12 +1896,11 @@ local function queryProxyExit(request, deadline)
   local routes = { "DIRECT" }
   local settings = NetworkWatcher:proxies()
   if settings.ProxyAutoConfigEnable == 1 then
-    local tester = findHomebrewExecutable("pactester")
-    if not tester then return nil, "pactester_missing" end
     local status, body = curl(settings.ProxyAutoConfigURLString, "", 10)
     if status ~= 0 then return nil, status == 28 and "request_timeout" or "pac_unreachable" end
-    local code, result = awaitProxyExitTask(tester,
-        { "-p", "-", "-u", "https://www.google.com/" }, body, 5, request)
+    local code, result = awaitProxyExitTask("/usr/bin/osascript",
+        { "-l", "JavaScript", "-e", SYSTEM_PAC_EVAL_SCRIPT, "--", "-", "url", "https://www.google.com/" },
+        body, 5, request)
     if code ~= 0 then return nil, "pac_invalid" end
     routes = {}
     for entry in result:gmatch("[^;]+") do
